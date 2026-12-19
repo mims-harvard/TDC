@@ -202,10 +202,14 @@ class BenchmarkGroup:
 			frac = [frac[0], frac[1], 0.0]
 		"""
         if split_method == "scaffold":
+            # group_by_connectivity is off here on purpose: these benchmark
+            # train/valid splits are published and must stay reproducible for
+            # existing leaderboard entries. See create_scaffold_split.
             out = create_scaffold_split(train_val,
                                         seed,
                                         frac=frac,
-                                        entity="Drug")
+                                        entity="Drug",
+                                        group_by_connectivity=False)
         elif split_method == "random":
             out = create_fold(train_val, seed, frac=frac)
         elif split_method == "combination":
