@@ -3,6 +3,7 @@
 import os, sys
 import numpy as np
 import pandas as pd
+from collections import defaultdict
 from tqdm import tqdm
 from .misc import print_sys
 
@@ -101,7 +102,92 @@ def create_fold_setting_cold(df, fold_seed, frac, entities):
     }
 
 
-def create_scaffold_split(df, seed, frac, entity):
+def _connectivity_key(smiles, Chem):
+    """connectivity key of a molecule: the first block of its standard InChIKey
+
+    The first 14 characters of a standard InChIKey encode the skeletal
+    connectivity only. Standard InChI normalises mobile hydrogens, so
+    prototropic tautomers, resonance forms and protonation states of the same
+    molecule share this block, while genuinely different molecules do not.
+    Salts are stripped first by keeping the largest covalent fragment, so a
+    free base and its salt also share a key.
+
+    Args:
+        smiles (str): a SMILES string
+        Chem: the ``rdkit.Chem`` module
+
+    Returns:
+        str: the 14-character connectivity block, or None if RDKit cannot
+            parse the SMILES or generate an InChIKey for it
+    """
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return None
+    try:
+        frags = Chem.GetMolFrags(mol, asMols=True)
+    except Exception:
+        frags = ()
+    if len(frags) > 1:
+        mol = max(frags, key=lambda m: m.GetNumHeavyAtoms())
+    try:
+        key = Chem.MolToInchiKey(mol)
+    except Exception:
+        return None
+    if not key or len(key) < 14:
+        return None
+    return key[:14]
+
+
+def _merge_by_connectivity(index_sets, idx2mol, Chem):
+    """merge scaffold groups that contain the same molecule up to connectivity
+
+    Murcko scaffolds are tautomer sensitive, so two protomers of one drug can
+    produce two different scaffold strings and land on opposite sides of a
+    split. Groups whose members share a connectivity key are merged into one
+    group, which the split then keeps together.
+
+    Args:
+        index_sets (list): a list of sets of row indices, one per scaffold
+        idx2mol (dict): a mapping from row index to SMILES string
+        Chem: the ``rdkit.Chem`` module
+
+    Returns:
+        tuple: the merged list of index sets, and the number of merges made
+    """
+    parent = list(range(len(index_sets)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def union(i, j):
+        root_i, root_j = find(i), find(j)
+        if root_i != root_j:
+            parent[max(root_i, root_j)] = min(root_i, root_j)
+            return True
+        return False
+
+    merges = 0
+    key2group = {}
+    for group_id, index_set in enumerate(index_sets):
+        for i in index_set:
+            key = _connectivity_key(idx2mol[i], Chem)
+            if key is None:
+                continue
+            if key in key2group:
+                merges += union(key2group[key], group_id)
+            else:
+                key2group[key] = group_id
+
+    merged = defaultdict(set)
+    for group_id in range(len(index_sets)):
+        merged[find(group_id)] |= index_sets[group_id]
+    return list(merged.values()), merges
+
+
+def create_scaffold_split(df, seed, frac, entity, group_by_connectivity=True):
     """create scaffold split. it first generates molecular scaffold for each molecule and then split based on scaffolds
     reference: https://github.com/chemprop/chemprop/blob/master/chemprop/data/scaffold.py
 
@@ -110,6 +196,11 @@ def create_scaffold_split(df, seed, frac, entity):
         fold_seed (int): the random seed
         frac (list): a list of train/valid/test fractions
         entity (str): the column name for where molecule stores
+        group_by_connectivity (bool, optional): keep molecules that differ only
+            in tautomer, resonance, protonation or salt form in the same split,
+            by merging scaffold groups that share a standard InChIKey
+            connectivity block, defaults to True. Set it to False to reproduce
+            splits generated before this safeguard was added.
 
     Returns:
         dict: a dictionary of splitted dataframes, where keys are train/valid/test and values correspond to each dataframe
@@ -126,8 +217,6 @@ def create_scaffold_split(df, seed, frac, entity):
             "Please install rdkit by 'conda install -c conda-forge rdkit'! ")
     from tqdm import tqdm
     from random import Random
-
-    from collections import defaultdict
 
     random = Random(seed)
 
@@ -153,6 +242,13 @@ def create_scaffold_split(df, seed, frac, entity):
 
     # index_sets = sorted(list(scaffolds.values()), key=lambda i: len(i), reverse=True)
     index_sets = list(scaffolds.values())
+    if group_by_connectivity:
+        index_sets, merges = _merge_by_connectivity(index_sets, idx2mol, Chem)
+        if merges:
+            print_sys(
+                str(merges) +
+                " scaffold group(s) merged because they hold the same molecule "
+                "up to tautomer, resonance, protonation or salt form...")
     big_index_sets = []
     small_index_sets = []
     for index_set in index_sets:
