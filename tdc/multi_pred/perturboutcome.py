@@ -10,6 +10,7 @@ from sklearn.model_selection import train_test_split
 import sys
 
 from ..utils import print_sys
+from .anndata_dataset import _obs_with_pos
 from .single_cell import CellXGeneTemplate
 from ..dataset_configs.config_map import scperturb_gene_datasets
 
@@ -157,9 +158,14 @@ class PerturbOutcome(CellXGeneTemplate):
                            ratios=[0.8, 0.1, 0.1],
                            random_state=42,
                            split_to_unseen=False,
-                           remove_unseen=True):
-        df = self.get_data()
-        cell_line_groups = df.obs.groupby("cell_line")
+                           remove_unseen=True,
+                           use_anndata=False):
+        if use_anndata:
+            obs, pos_col = _obs_with_pos(self.adata.obs)
+            cell_line_groups = obs.groupby("cell_line")
+        else:
+            df = self.get_data()
+            cell_line_groups = df.obs.groupby("cell_line")
         cell_line_splits = {}
         for cell_line, cell_line_group in cell_line_groups:
             control = cell_line_group[cell_line_group["perturbation"] ==
@@ -184,13 +190,22 @@ class PerturbOutcome(CellXGeneTemplate):
                     laft = len(test), len(dev)
                     adj = sum(lbef) - sum(laft)
                 # TODO: filters might dilute test/dev siginificantly ...
-                cell_line_splits[cell_line] = {
-                    "control": control,
-                    "train": train,
-                    "test": test,
-                    "dev": dev,
-                    "adj": adj,
-                }
+                if use_anndata:
+                    cell_line_splits[cell_line] = {
+                        "control": self.adata[control[pos_col].to_numpy()],
+                        "train": self.adata[train[pos_col].to_numpy()],
+                        "test": self.adata[test[pos_col].to_numpy()],
+                        "dev": self.adata[dev[pos_col].to_numpy()],
+                        "adj": adj,
+                    }
+                else:
+                    cell_line_splits[cell_line] = {
+                        "control": control,
+                        "train": train,
+                        "test": test,
+                        "dev": dev,
+                        "adj": adj,
+                    }
             else:
                 perturbs = cell_line_group["perturbation"].unique()
                 perturbs_train, tmp = train_test_split(
@@ -201,21 +216,26 @@ class PerturbOutcome(CellXGeneTemplate):
                     tmp,
                     test_size=ratios[2] / (ratios[1] + ratios[2]),
                     random_state=random_state)
-                cell_line_splits[cell_line] = {
-                    "control":
-                        control,
-                    "train":
-                        cell_line_group[
-                            cell_line_group["perturbation"].isin(perturbs_train)
-                        ],
-                    "test":
-                        cell_line_group[
-                            cell_line_group["perturbation"].isin(perturbs_test)
-                        ],
-                    "dev":
-                        cell_line_group[
-                            cell_line_group["perturbation"].isin(perturbs_dev)]
-                }
+                train = cell_line_group[
+                    cell_line_group["perturbation"].isin(perturbs_train)]
+                test = cell_line_group[
+                    cell_line_group["perturbation"].isin(perturbs_test)]
+                dev = cell_line_group[
+                    cell_line_group["perturbation"].isin(perturbs_dev)]
+                if use_anndata:
+                    cell_line_splits[cell_line] = {
+                        "control": self.adata[control[pos_col].to_numpy()],
+                        "train": self.adata[train[pos_col].to_numpy()],
+                        "test": self.adata[test[pos_col].to_numpy()],
+                        "dev": self.adata[dev[pos_col].to_numpy()],
+                    }
+                else:
+                    cell_line_splits[cell_line] = {
+                        "control": control,
+                        "train": train,
+                        "test": test,
+                        "dev": dev,
+                    }
 
         return cell_line_splits
 
@@ -357,10 +377,15 @@ class PerturbOutcome(CellXGeneTemplate):
                   random_state=42,
                   train_val_gene_set_size=0.75,
                   combo_seen2_train_frac=0.75,
-                  remove_unseen=True):
+                  remove_unseen=True,
+                  use_anndata=False):
         """obtain train/dev/test splits for each cell_line
         counterfactual prediction model is trained on a single cell line and then evaluated on same cell line
         and against new cell lines
+
+        When ``self.is_gene`` is True, this always returns AnnData splits and
+        subgroup metadata. For non-gene datasets, set ``use_anndata=True`` to
+        return AnnData subsets instead of pandas DataFrames.
         """
 
         if self.is_gene:
@@ -405,7 +430,25 @@ class PerturbOutcome(CellXGeneTemplate):
             return self.get_cellline_split(split_to_unseen=unseen,
                                            ratios=ratios,
                                            random_state=random_state,
-                                           remove_unseen=remove_unseen)
+                                           remove_unseen=remove_unseen,
+                                           use_anndata=use_anndata)
+        if use_anndata:
+            obs, pos_col = _obs_with_pos(self.adata.obs)
+            control = obs[obs["perturbation"] == "control"]
+            perturbs = obs[obs["perturbation"] != "control"]
+            train, tmp = train_test_split(perturbs,
+                                          test_size=ratios[1] + ratios[2],
+                                          random_state=random_state)
+            test, dev = train_test_split(tmp,
+                                         test_size=ratios[2] /
+                                         (ratios[1] + ratios[2]),
+                                         random_state=random_state)
+            return {
+                "control": self.adata[control[pos_col].to_numpy()],
+                "train": self.adata[train[pos_col].to_numpy()],
+                "dev": self.adata[dev[pos_col].to_numpy()],
+                "test": self.adata[test[pos_col].to_numpy()],
+            }
         df = self.get_data()
         # just do a random split, otherwise you'll split by cell line...
         control = df[df["perturbation"] == "control"]
